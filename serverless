@@ -1,0 +1,699 @@
+
+Repository layout
+serverless-image-processor/
+│
+├─ lambda/
+│  ├─ image-processor/
+│  │  ├─ index.js
+│  │  └─ package.json
+│  └─ upload-api/
+│     ├─ index.js
+│     └─ package.json
+│
+├─ infrastructure/
+│  └─ template.yaml
+│
+├─ docs/
+│  └─ architecture-diagram.png   # (placeholder explained in README)
+│
+├─ .gitignore
+├─ LICENSE
+└─ README.md
+
+Files
+.gitignore
+# Node
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+package-lock.json
+
+# SAM/Build
+.aws-sam/
+*.zip
+
+# macOS / IDEs
+.DS_Store
+.vscode/
+.idea/
+
+LICENSE (MIT)
+MIT License
+
+Copyright (c) 2025
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+lambda/image-processor/package.json
+{
+  "name": "image-processor",
+  "version": "1.0.0",
+  "description": "S3-triggered Lambda to resize and watermark images",
+  "main": "index.js",
+  "type": "commonjs",
+  "license": "MIT",
+  "dependencies": {
+    "aws-sdk": "^2.1612.0",
+    "sharp": "^0.33.4"
+  }
+}
+
+lambda/image-processor/index.js
+/**
+ * Image Processor Lambda
+ * - Triggered by S3:ObjectCreated:* on the Source bucket
+ * - Downloads the image, generates multiple sizes, applies an optional text watermark,
+ *   and writes results to the Destination bucket in subfolders: /thumb, /medium, /large
+ * - Optionally writes metadata to DynamoDB if DDB_TABLE is set
+ */
+
+const AWS = require('aws-sdk');
+const s3 = new AWS.S3();
+const dynamodb = new AWS.DynamoDB.DocumentClient();
+const sharp = require('sharp');
+
+const DEST_BUCKET = process.env.DEST_BUCKET;
+const DDB_TABLE = process.env.DDB_TABLE; // optional
+const WATERMARK_TEXT = process.env.WATERMARK_TEXT || ""; // optional
+const OUTPUT_FORMAT = process.env.OUTPUT_FORMAT || "jpeg"; // jpeg | webp | png | avif
+const JPEG_QUALITY = parseInt(process.env.JPEG_QUALITY || "80", 10);
+
+// Target sizes (width in px)
+const SIZES = [
+  { name: "thumb", width: 200 },
+  { name: "medium", width: 800 },
+  { name: "large", width: 1600 }
+];
+
+exports.handler = async (event) => {
+  console.log(JSON.stringify(event, null, 2));
+
+  const record = event.Records?.[0];
+  if (!record) return;
+
+  const srcBucket = record.s3.bucket.name;
+  const srcKey = decodeURIComponent(record.s3.object.key.replace(/\+/g, ' '));
+
+  // Ignore if object is already in destination paths to avoid loops
+  if (srcKey.startsWith('thumb/') || srcKey.startsWith('medium/') || srcKey.startsWith('large/')) {
+    console.log("Skipping already-processed key:", srcKey);
+    return;
+  }
+
+  try {
+    // Fetch original
+    const { Body: imageBuffer, ContentType } = await s3.getObject({ Bucket: srcBucket, Key: srcKey }).promise();
+
+    const results = [];
+    for (const size of SIZES) {
+      const outputKey = `${size.name}/${srcKey.replace(/^uploads\//, '')}`;
+      const processed = await processImage(imageBuffer, size.width, WATERMARK_TEXT);
+
+      await s3.putObject({
+        Bucket: DEST_BUCKET,
+        Key: outputKeyWithExt(outputKey, OUTPUT_FORMAT),
+        Body: processed.buffer,
+        ContentType: contentTypeFor(OUTPUT_FORMAT),
+        Metadata: {
+          originalkey: srcKey,
+          width: String(processed.metadata.width || size.width),
+          height: String(processed.metadata.height || 0),
+          format: OUTPUT_FORMAT
+        }
+      }).promise();
+
+      results.push({
+        variant: size.name,
+        key: outputKeyWithExt(outputKey, OUTPUT_FORMAT),
+        width: processed.metadata.width,
+        height: processed.metadata.height
+      });
+
+      console.log(`Wrote ${size.name}: s3://${DEST_BUCKET}/${outputKeyWithExt(outputKey, OUTPUT_FORMAT)}`);
+    }
+
+    // Optional: write metadata to DynamoDB
+    if (DDB_TABLE) {
+      const now = new Date().toISOString();
+      const item = {
+        id: `${srcBucket}:${srcKey}`, // simple PK
+        sourceBucket: srcBucket,
+        sourceKey: srcKey,
+        destBucket: DEST_BUCKET,
+        results,
+        uploadedAt: now,
+        contentType: ContentType || null,
+        watermark: WATERMARK_TEXT || null
+      };
+      await dynamodb.put({ TableName: DDB_TABLE, Item: item }).promise();
+      console.log(`Metadata saved to DynamoDB ${DDB_TABLE}`);
+    }
+
+    console.log("Processing complete.");
+  } catch (err) {
+    console.error("Processing failed:", err);
+    throw err;
+  }
+};
+
+function contentTypeFor(format) {
+  switch (format) {
+    case "jpeg": return "image/jpeg";
+    case "png": return "image/png";
+    case "webp": return "image/webp";
+    case "avif": return "image/avif";
+    default: return "application/octet-stream";
+  }
+}
+
+function outputKeyWithExt(key, format) {
+  return key.replace(/\.[^.]+$/, '') + `.${format}`;
+}
+
+async function processImage(buffer, width, watermarkText) {
+  let pipeline = sharp(buffer, { failOn: 'none' }).rotate().resize({ width, withoutEnlargement: true });
+
+  // Choose output format + quality
+  switch (OUTPUT_FORMAT) {
+    case "jpeg":
+      pipeline = pipeline.jpeg({ quality: JPEG_QUALITY, mozjpeg: true });
+      break;
+    case "png":
+      pipeline = pipeline.png();
+      break;
+    case "webp":
+      pipeline = pipeline.webp({ quality: JPEG_QUALITY });
+      break;
+    case "avif":
+      pipeline = pipeline.avif({ quality: JPEG_QUALITY });
+      break;
+  }
+
+  if (watermarkText) {
+    const svg = makeWatermarkSVG(watermarkText);
+    pipeline = pipeline.composite([{ input: Buffer.from(svg), gravity: 'southeast' }]);
+  }
+
+  const output = await pipeline.toBuffer({ resolveWithObject: true });
+  return { buffer: output.data, metadata: output.info };
+}
+
+function makeWatermarkSVG(text) {
+  // semi-transparent, small text with padding
+  const fontSize = 20;
+  const padding = 10;
+  return `
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="60">
+  <style>
+    .wm { fill: white; font-size: ${fontSize}px; font-family: Arial, Helvetica, sans-serif; opacity: 0.7; }
+    .bg { fill: black; opacity: 0.25; }
+  </style>
+  <rect x="0" y="0" width="400" height="60" class="bg"/>
+  <text x="${padding}" y="${fontSize + padding}" class="wm">${escapeXML(text)}</text>
+</svg>`;
+}
+
+function escapeXML(s) {
+  return s.replace(/[<>&'"]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;',"'":'&apos;','"':'&quot;'}[c]));
+}
+
+lambda/upload-api/package.json (optional API for presigned URLs)
+{
+  "name": "upload-api",
+  "version": "1.0.0",
+  "description": "Lambda for generating S3 presigned upload URLs",
+  "main": "index.js",
+  "type": "commonjs",
+  "license": "MIT",
+  "dependencies": {
+    "aws-sdk": "^2.1612.0",
+    "uuid": "^9.0.1"
+  }
+}
+
+lambda/upload-api/index.js (optional)
+/**
+ * Upload API Lambda
+ * - Returns a presigned PUT URL for the Source bucket so clients can upload directly.
+ * - Expects: query param ?contentType=image/jpeg (or application/octet-stream)
+ */
+
+const AWS = require('aws-sdk');
+const { v4: uuidv4 } = require('uuid');
+const s3 = new AWS.S3();
+
+const SOURCE_BUCKET = process.env.SOURCE_BUCKET;
+const URL_EXPIRY_SECONDS = parseInt(process.env.URL_EXPIRY_SECONDS || "300", 10); // 5 mins
+
+exports.handler = async (event) => {
+  try {
+    const params = event.queryStringParameters || {};
+    const contentType = params.contentType || 'application/octet-stream';
+
+    // Put uploads under uploads/ with a uuid filename
+    const key = `uploads/${uuidv4()}.${extFromContentType(contentType)}`;
+
+    const url = await s3.getSignedUrlPromise('putObject', {
+      Bucket: SOURCE_BUCKET,
+      Key: key,
+      ContentType: contentType,
+      Expires: URL_EXPIRY_SECONDS
+    });
+
+    return ok({
+      uploadUrl: url,
+      key,
+      bucket: SOURCE_BUCKET
+    });
+  } catch (err) {
+    console.error(err);
+    return error(500, "Failed to generate upload URL");
+  }
+};
+
+function extFromContentType(ct) {
+  if (ct === 'image/jpeg' || ct === 'image/jpg') return 'jpg';
+  if (ct === 'image/png') return 'png';
+  if (ct === 'image/webp') return 'webp';
+  if (ct === 'image/avif') return 'avif';
+  return 'bin';
+}
+
+function ok(body) {
+  return {
+    statusCode: 200,
+    headers: corsHeaders(),
+    body: JSON.stringify(body)
+  };
+}
+
+function error(code, message) {
+  return {
+    statusCode: code,
+    headers: corsHeaders(),
+    body: JSON.stringify({ message })
+  };
+}
+
+function corsHeaders() {
+  return {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Methods": "GET,OPTIONS"
+  };
+}
+
+infrastructure/template.yaml (AWS SAM)
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Serverless Image Processing with S3 -> Lambda -> S3 (+ optional API + DynamoDB)
+
+Globals:
+  Function:
+    Runtime: nodejs18.x
+    Timeout: 60
+    MemorySize: 1024
+    Tracing: Active
+    Environment:
+      Variables:
+        NODE_OPTIONS: "--enable-source-maps"
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: serverless-image-processor
+  EnableUploadApi:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+  EnableDynamoDB:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+  WatermarkText:
+    Type: String
+    Default: ""
+    Description: Optional text watermark (leave empty to disable)
+  OutputFormat:
+    Type: String
+    AllowedValues: ["jpeg", "png", "webp", "avif"]
+    Default: "jpeg"
+  JpegQuality:
+    Type: Number
+    Default: 80
+    MinValue: 1
+    MaxValue: 100
+
+Conditions:
+  UseUploadApi: !Equals [!Ref EnableUploadApi, "true"]
+  UseDynamoDB: !Equals [!Ref EnableDynamoDB, "true"]
+
+Resources:
+
+  # Source bucket where users upload originals
+  SourceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # Destination bucket for processed images
+  DestBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # Optional metadata store
+  ImagesTable:
+    Type: AWS::DynamoDB::Table
+    Condition: UseDynamoDB
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+      TableName: !Sub ${ProjectName}-images
+
+  ImageProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-image-processor
+      CodeUri: ../lambda/image-processor/
+      Handler: index.handler
+      Environment:
+        Variables:
+          DEST_BUCKET: !Ref DestBucket
+          DDB_TABLE: !If [UseDynamoDB, !Ref ImagesTable, ""]
+          WATERMARK_TEXT: !Ref WatermarkText
+          OUTPUT_FORMAT: !Ref OutputFormat
+          JPEG_QUALITY: !Ref JpegQuality
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref SourceBucket
+        - S3WritePolicy:
+            BucketName: !Ref DestBucket
+        - !If
+          - UseDynamoDB
+          - DynamoDBCrudPolicy:
+              TableName: !Ref ImagesTable
+          - !Ref "AWS::NoValue"
+      Events:
+        OnUpload:
+          Type: S3
+          Properties:
+            Bucket: !Ref SourceBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: uploads/
+
+  # Optional: API Gateway + Lambda to generate presigned upload URLs
+  UploadApiFunction:
+    Type: AWS::Serverless::Function
+    Condition: UseUploadApi
+    Properties:
+      FunctionName: !Sub ${ProjectName}-upload-api
+      CodeUri: ../lambda/upload-api/
+      Handler: index.handler
+      Environment:
+        Variables:
+          SOURCE_BUCKET: !Ref SourceBucket
+          URL_EXPIRY_SECONDS: "300"
+      Policies:
+        - S3WritePolicy:
+            BucketName: !Ref SourceBucket
+      Events:
+        GetUploadUrl:
+          Type: Api
+          Properties:
+            Path: /upload-url
+            Method: get
+            RestApiId: !Ref PublicApi
+
+  PublicApi:
+    Type: AWS::Serverless::Api
+    Condition: UseUploadApi
+    Properties:
+      Name: !Sub ${ProjectName}-api
+      StageName: Prod
+      TracingEnabled: true
+      Cors:
+        AllowMethods: "'GET,OPTIONS'"
+        AllowHeaders: "'Content-Type'"
+        AllowOrigin: "'*'"
+
+Outputs:
+  SourceBucketName:
+    Description: Source bucket (upload originals here)
+    Value: !Ref SourceBucket
+  DestBucketName:
+    Description: Destination bucket (processed outputs here)
+    Value: !Ref DestBucket
+  ApiEndpoint:
+    Condition: UseUploadApi
+    Description: Public API endpoint base URL
+    Value: !Sub https://${PublicApi}.execute-api.${AWS::Region}.amazonaws.com/Prod
+  DynamoDBTable:
+    Condition: UseDynamoDB
+    Description: DynamoDB table for metadata
+    Value: !Ref ImagesTable
+
+docs/architecture-diagram.png
+
+Add any simple diagram image (can be exported from draw.io, Excalidraw, etc.). The README explains what to draw; you can commit a placeholder and replace later.
+
+README.md
+# Serverless Image Processing (S3 → Lambda → S3)
+
+An event-driven, cost-efficient **serverless** app. Users upload images to a **Source S3 bucket**, which triggers a **Lambda** function that resizes and (optionally) watermarks the images, then stores variants in a **Destination S3 bucket**. Optionally:
+- **API Gateway** + **Lambda** returns presigned URLs so clients can upload directly.
+- **DynamoDB** stores metadata (sizes, keys, timestamps).
+
+## 🏗 Architecture
+
+
+Client → (optional) API Gateway → Upload API Lambda → Presigned PUT → Source S3 (uploads/)
+Source S3 (ObjectCreated) → Image Processor Lambda → Dest S3 (thumb/ medium/ large/)
+↳ (optional) DynamoDB metadata
+
+
+See `docs/architecture-diagram.png` (replace the placeholder with your drawing if you like).
+
+## ✨ Features
+- Multiple sizes: `thumb (200px)`, `medium (800px)`, `large (1600px)`
+- Optional **text watermark**
+- Output format switch: `jpeg | png | webp | avif` (default: `jpeg`)
+- Optional **DynamoDB** metadata
+- Optional **API Gateway** to get **presigned upload URLs**
+- IaC with **AWS SAM**
+
+## 📦 AWS Services
+- **Amazon S3** (source + destination)
+- **AWS Lambda** (Node.js 18 + Sharp)
+- **Amazon API Gateway** (optional)
+- **Amazon DynamoDB** (optional)
+- **AWS X-Ray tracing** (enabled via SAM Globals)
+
+## 🔐 Security Highlights
+- Buckets block public access by default
+- Server-side encryption (SSE-S3/AES256) on buckets
+- Least-privilege IAM policies (read source, write dest, optional DynamoDB)
+- CORS on API endpoint (locked to GET/OPTIONS)
+- No public bucket policies
+
+> Tip: For stronger encryption/compliance, switch to KMS-managed keys and add `BucketKeyEnabled: true`.
+
+## 🚀 Deploy
+
+**Prereqs**
+- AWS account + credentials configured (`aws configure`)
+- AWS SAM CLI installed
+- Node.js 18+ (SAM will bundle your dependencies)
+
+**1) Clone & build**
+```bash
+sam build --use-container
+
+
+2) Deploy (guided first time)
+
+sam deploy --guided
+
+
+During the prompts you can keep defaults or set:
+
+ProjectName (stack prefix)
+
+EnableUploadApi (true or false)
+
+EnableDynamoDB (true or false)
+
+WatermarkText (e.g., "© My Brand")
+
+OutputFormat (jpeg|png|webp|avif)
+
+JpegQuality (1–100; used for jpeg/webp/avif)
+
+SAM will output:
+
+SourceBucketName
+
+DestBucketName
+
+ApiEndpoint (if enabled)
+
+DynamoDBTable (if enabled)
+
+🧪 Test
+A) Using the optional API (presigned URL)
+
+Get a presigned URL:
+
+curl -s "https://YOUR_API_ID.execute-api.YOUR_REGION.amazonaws.com/Prod/upload-url?contentType=image/jpeg"
+
+
+Response:
+
+{ "uploadUrl": "...", "key": "uploads/UUID.jpg", "bucket": "your-source-bucket" }
+
+
+Upload the image:
+
+curl -X PUT -H "Content-Type: image/jpeg" --data-binary @local-image.jpg "UPLOAD_URL_FROM_PREVIOUS_STEP"
+
+
+Wait a few seconds. Check the destination bucket under:
+
+thumb/UUID.jpeg
+
+medium/UUID.jpeg
+
+large/UUID.jpeg
+
+B) Direct S3 upload (no API)
+aws s3 cp local-image.jpg s3://<SourceBucketName>/uploads/local-image.jpg
+
+
+Then verify processed outputs in the destination bucket.
+
+C) DynamoDB (optional)
+
+If you enabled it, query the item by id = "<SourceBucketName>:uploads/local-image.jpg".
+
+⚙️ Configuration (Environment Variables)
+
+The image processor Lambda supports:
+
+DEST_BUCKET (auto-injected)
+
+DDB_TABLE (optional; empty disables)
+
+WATERMARK_TEXT (optional; empty disables)
+
+OUTPUT_FORMAT (jpeg|png|webp|avif; default jpeg)
+
+JPEG_QUALITY (1–100; default 80)
+
+The upload API Lambda supports:
+
+SOURCE_BUCKET (auto-injected)
+
+URL_EXPIRY_SECONDS (default 300)
+
+💰 Cost Considerations
+
+S3: storage + PUT/GET requests
+
+Lambda: GB-seconds per invocation (auto-scales to 0)
+
+API Gateway (optional): per million requests
+
+DynamoDB (optional): on-demand (PAY_PER_REQUEST)
+
+For minimal cost:
+
+Disable API/Dynamo unless needed
+
+Use webp/avif to reduce size (trading CPU for storage)
+
+Set a Lifecycle Rule on destination bucket to transition infrequent variants to infrequent access/Glacier
+
+🔧 Local Dev Tips
+
+Use sam local invoke with an S3 event JSON
+
+Keep sharp bundled by running sam build so native binaries match Lambda
+
+🧹 Cleanup
+sam delete
+
+
+This removes stack resources (buckets must be empty; empty them first).
+
+📚 Learning Outcomes
+
+Event-driven architectures using S3 → Lambda triggers
+
+Cost-efficient auto-scaling with serverless
+
+Security with IAM least privilege and S3 public access blocks
+
+📝 Notes
+
+By default, only objects under uploads/ trigger processing (see the event filter in the template). Adjust if you want all keys to trigger.
+
+To serve processed images on a CDN, add CloudFront in front of the destination bucket.
+
+Folder Reference
+
+lambda/image-processor: main S3 trigger (resize + watermark)
+
+lambda/upload-api: optional presigned URL generator for uploads
+
+infrastructure/template.yaml: SAM template (IaC)
+
+docs/architecture-diagram.png: replace with your PNG diagram
+
+
+---
+
+That’s everything. Create a folder named `serverless-image-processor/`, drop these files in the exact paths, commit, and push to GitHub. If you want me to add a CloudFront + OAC option, step functions, or Terraform version, say the word and I’ll extend this repo.
